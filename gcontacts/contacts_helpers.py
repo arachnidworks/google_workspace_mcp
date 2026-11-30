@@ -7,6 +7,8 @@ and Pydantic input models in contacts_tools.py.
 """
 
 import asyncio
+import base64
+import binascii
 import datetime
 import logging
 import re
@@ -14,11 +16,18 @@ from typing import Any, Dict, List, Optional
 
 from googleapiclient.errors import HttpError
 
-from core.utils import UserInputError, check_path_segment
+from core.utils import (
+    NotARegularFileError,
+    UserInputError,
+    check_path_segment,
+    local_file_access_enabled,
+    open_validated_file,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PERSON_FIELDS = "names,nicknames,emailAddresses,phoneNumbers,organizations"
+OTHER_CONTACT_FIELDS = "names,emailAddresses,phoneNumbers"
 
 
 def _resource_name(value: str, collection: str, label: str) -> str:
@@ -42,6 +51,86 @@ _URL_SCHEME_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MAX_CONTACT_PHOTO_BYTES = 5 * 1024 * 1024
+
+
+def _prepare_contact_photo(
+    photo_base64: Optional[str], file_path: Optional[str]
+) -> str:
+    """Read one bounded photo input; leave image decoding to the People API."""
+    if (photo_base64 is None) == (file_path is None):
+        sources = (
+            "photo_base64 or file_path"
+            if local_file_access_enabled()
+            else "photo_base64"
+        )
+        raise UserInputError(f"set_photo takes exactly one photo input: {sources}.")
+
+    if file_path is not None:
+        try:
+            with open_validated_file(file_path) as image:
+                photo = image.read(_MAX_CONTACT_PHOTO_BYTES + 1)
+        except NotARegularFileError:
+            raise UserInputError("Contact photo must be a regular file.") from None
+        except (OSError, ValueError) as exc:
+            raise UserInputError(f"Cannot read contact photo: {exc}") from exc
+    elif photo_base64 is not None:
+        max_encoded = 4 * ((_MAX_CONTACT_PHOTO_BYTES + 2) // 3)
+        if len(photo_base64) > max_encoded:
+            raise UserInputError("Contact photo exceeds the 5 MiB tool limit.")
+        try:
+            photo = base64.b64decode(photo_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise UserInputError(
+                "photo_base64 must be raw, valid Base64 (not a data URL)."
+            ) from exc
+
+    if not photo:
+        raise UserInputError("Contact photo must not be empty.")
+    if len(photo) > _MAX_CONTACT_PHOTO_BYTES:
+        raise UserInputError("Contact photo exceeds the 5 MiB tool limit.")
+    return base64.b64encode(photo).decode("ascii")
+
+
+async def _manage_contact_photo(
+    service: Any,
+    user_google_email: str,
+    resource_name: str,
+    action: str,
+    photo_base64: Optional[str],
+    file_path: Optional[str],
+) -> str:
+    """Set or remove only the contact photo; on set, return the new photo URL."""
+    contact_id = resource_name.removeprefix("people/")
+    if action == "delete_photo":
+        await asyncio.to_thread(
+            service.people().deleteContactPhoto(resourceName=resource_name).execute
+        )
+        return (
+            f"Contact photo removed for {user_google_email}:\nContact ID: {contact_id}"
+        )
+
+    encoded = await asyncio.to_thread(_prepare_contact_photo, photo_base64, file_path)
+    result = await asyncio.to_thread(
+        service.people()
+        .updateContactPhoto(
+            resourceName=resource_name,
+            body={
+                "photoBytes": encoded,
+                "personFields": "photos",
+                "sources": ["READ_SOURCE_TYPE_CONTACT"],
+            },
+        )
+        .execute
+    )
+    response = (
+        f"Contact photo updated for {user_google_email}:\nContact ID: {contact_id}"
+    )
+    for photo in result.get("person", {}).get("photos", []):
+        if photo.get("url"):
+            response += f"\nPhoto URL: {photo['url']}"
+    return response
+
 
 def _is_expired_sync_token(exc: HttpError) -> bool:
     """Recognize the People API expiry reason, retaining HTTP 410 as a fallback."""
@@ -57,6 +146,13 @@ def _is_expired_sync_token(exc: HttpError) -> bool:
             for detail in details
         )
     )
+
+
+def _search_request(service: Any, source: str, **params: Any) -> Any:
+    """Build a saved contacts or other contacts search request."""
+    if source == "other":
+        return service.otherContacts().search(**params)
+    return service.people().searchContacts(**params)
 
 
 async def _list_contacts(
