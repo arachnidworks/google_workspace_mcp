@@ -24,6 +24,7 @@ from gcalendar.calendar_helpers import (
     _create_calendar,
     _format_event_detail_lines,
     _format_event_time,
+    _format_freebusy_errors,
     _get_meeting_link,
     _manage_calendar_acl,
     _move_event,
@@ -152,7 +153,7 @@ async def get_events(
         max_results (int): The maximum number of events to return in one page. Defaults to 25. Ignored if event_id is provided.
         page_token (Optional[str]): Token for the next page, taken from a previous response. When single_events=True, also pass the response's Pagination time_min as time_min, even if omitted on the first call. Keep all other query parameters unchanged. Ignored if event_id is provided.
         query (Optional[str]): A keyword to search for within event fields (summary, description, location). Ignored if event_id is provided.
-        detailed (bool): Whether to return detailed event information including description, location, colour (colorId), attendees, and attendee details (response status, organizer, optional flags). Recurring instances also report the parent series ID needed to edit the whole series; recurring masters report their raw RFC5545 recurrence rules; and events that are not ordinary confirmed meetings report their event type (outOfOffice, workingLocation, focusTime) and status. Custom reminders (an empty list means none), non-default visibility and transparency are reported too; events using the calendar's default reminders omit the Reminders line. Defaults to False.
+        detailed (bool): Whether to return detailed event information including description, location, colour (colorId), attendees, and attendee details (response status, organizer, optional flags). Recurring instances also report the parent series ID needed to edit the whole series; recurring masters report their raw RFC5545 recurrence rules; and events that are not ordinary confirmed meetings report their event type (outOfOffice, workingLocation, focusTime) and status. Custom reminders in prose ('popup 10 min before', or 'none' when there are no overrides), non-default visibility and transparency are reported too; events using the calendar's default reminders omit the Reminders line. Defaults to False.
         include_attachments (bool): Whether to include attachment information in detailed event output. When True, shows attachment details (fileId, fileUrl, mimeType, title) for events that have attachments. Only applies when detailed=True. Set this to True when you need to view or access files that have been attached to calendar events, such as meeting documents, presentations, or other shared files. Defaults to False.
         single_events (bool): Whether to expand recurring series into individual instances. Defaults to True for backwards compatibility. Set to False with detailed=True to retrieve recurring master events and their exact RFC5545 recurrence rules instead of inferring cadence from expanded instances.
 
@@ -2134,10 +2135,11 @@ async def query_freebusy(
 
     # Parse the response
     calendars = freebusy_result.get("calendars", {})
+    groups = freebusy_result.get("groups", {})
     time_min_result = freebusy_result.get("timeMin", formatted_time_min)
     time_max_result = freebusy_result.get("timeMax", formatted_time_max)
 
-    if not calendars:
+    if not calendars and not groups:
         return f"No free/busy information found for the requested calendars for {user_google_email}."
 
     # Format the output
@@ -2147,17 +2149,23 @@ async def query_freebusy(
         "",
     ]
 
+    for group_id, group_data in groups.items():
+        output_lines.append(f"Group: {group_id}")
+        errors = group_data.get("errors", [])
+        if errors:
+            output_lines.extend(_format_freebusy_errors(errors))
+        else:
+            members = group_data.get("calendars", [])
+            output_lines.append(f"  Members: {', '.join(members) or 'none'}")
+        output_lines.append("")
+
     for cal_id, cal_data in calendars.items():
         output_lines.append(f"Calendar: {cal_id}")
 
         # Check for errors
         errors = cal_data.get("errors", [])
         if errors:
-            output_lines.append("  Errors:")
-            for error in errors:
-                domain = error.get("domain", "unknown")
-                reason = error.get("reason", "unknown")
-                output_lines.append(f"    - {domain}: {reason}")
+            output_lines.extend(_format_freebusy_errors(errors))
             output_lines.append("")
             continue
 
