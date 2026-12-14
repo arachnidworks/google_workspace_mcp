@@ -230,6 +230,11 @@ def _parse_a1_range(range_name: str, sheets: List[dict]) -> dict:
     start_col, start_row = _parse_a1_part(start)
     end_col, end_row = _parse_a1_part(end)
 
+    if start_row is not None and end_row is not None and start_row > end_row:
+        start_row, end_row = end_row, start_row
+    if start_col is not None and end_col is not None and start_col > end_col:
+        start_col, end_col = end_col, start_col
+
     grid_range = {"sheetId": sheet_id}
     if start_row is not None:
         grid_range["startRowIndex"] = start_row
@@ -935,7 +940,9 @@ def _grid_range_to_a1(grid_range: dict, sheet_titles: dict[int, str]) -> str:
     sheet_id = grid_range.get("sheetId")
     if sheet_id is None and 0 in sheet_titles:
         sheet_id = 0
-    sheet_title = sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    sheet_title = _quote_sheet_title_for_a1(
+        sheet_titles.get(sheet_id, f"Sheet {sheet_id}")
+    )
 
     start_row = grid_range.get("startRowIndex")
     end_row = grid_range.get("endRowIndex")

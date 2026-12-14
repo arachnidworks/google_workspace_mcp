@@ -2656,6 +2656,43 @@ async def test_import_to_google_doc_accepts_markdown_content(mock_resolve_folder
     assert "Successfully imported" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_name, title",
+    [
+        ("Notes v1.2", "Notes v1.2"),
+        ("Minutes 11.12.2026", "Minutes 11.12.2026"),
+        ("Plan. Final draft", "Plan. Final draft"),
+        ("Budget 2025/2026.md", "Budget 2025/2026"),
+        ("My Doc.md", "My Doc"),
+        ("Report.bin", "Report"),
+        ("Report", "Report"),
+    ],
+)
+@patch("gdrive.drive_helpers.resolve_folder_id", new_callable=AsyncMock)
+async def test_import_to_google_doc_title_drops_only_the_extension(
+    mock_resolve_folder: AsyncMock, file_name: str, title: str
+) -> None:
+    mock_resolve_folder.return_value = "root"
+    mock_service = Mock()
+    mock_service.files().create().execute.return_value = {
+        "id": "doc123",
+        "mimeType": "application/vnd.google-apps.document",
+    }
+
+    result = await _unwrap(import_to_google_doc)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name=file_name,
+        content="# Title",
+        source_format="md",
+    )
+
+    body = mock_service.files.return_value.create.call_args.kwargs["body"]
+    assert body["name"] == title
+    assert f"Successfully imported '{title}'" in result
+
+
 # ---------------------------------------------------------------------------
 # Drive shortcut resolution
 # ---------------------------------------------------------------------------
@@ -3463,6 +3500,109 @@ async def test_get_drive_file_permissions_my_drive_uses_inline(mock_resolve):
     assert "NOT shared with 'Anyone with the link'" in result
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_file_permissions_viewer_is_not_told_private(
+    mock_resolve: AsyncMock, shared: bool
+) -> None:
+    """files.get() leaves out permissions for a caller who can't share the file."""
+    mock_resolve.return_value = ("file456", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file456",
+        "name": "shared-with-me.pdf",
+        "mimeType": "application/pdf",
+        "shared": shared,
+        "webViewLink": "https://drive.google.com/file/d/file456/view",
+    }
+
+    result = await _unwrap(get_drive_file_permissions)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file456",
+    )
+
+    assert f"Shared: {shared}" in result
+    assert "private file" not in result
+    assert "NOT shared with 'Anyone with the link'" not in result
+    assert "Permissions hidden" in result
+    assert "Unknown whether this file is shared with 'Anyone with the link'" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_file_permissions_shared_drive_reader_keeps_metadata(
+    mock_resolve: AsyncMock,
+) -> None:
+    """A 403 from permissions.list still returns the file's metadata."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _shared_drive_link_service()
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"),
+        b'{"error": {"errors": [{"reason": "insufficientFilePermissions"}]}}',
+    )
+
+    result = await _unwrap(get_drive_file_permissions)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file123",
+    )
+
+    assert "File: spec.pdf" in result
+    assert "Shared Drive ID: 0ASharedDriveId" in result
+    assert "Permissions hidden" in result
+    assert "Unknown whether this file is shared with 'Anyone with the link'" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, content",
+    [
+        (429, b"{}"),
+        (403, b'{"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}'),
+        (500, b"{}"),
+    ],
+)
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_file_permissions_raises_other_permission_errors(
+    mock_resolve: AsyncMock, status: int, content: bytes
+) -> None:
+    """Quota, rate-limit and server errors reach handle_http_errors."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _shared_drive_link_service()
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=status, reason="Error"), content
+    )
+
+    with pytest.raises(HttpError):
+        await _unwrap(get_drive_file_permissions)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_file_permissions_raises_files_get_errors(
+    mock_resolve: AsyncMock,
+) -> None:
+    """A failed files.get() reaches handle_http_errors instead of a success string."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.side_effect = HttpError(
+        SimpleNamespace(status=404, reason="Not Found"), b"{}"
+    )
+
+    with pytest.raises(HttpError):
+        await _unwrap(get_drive_file_permissions)(
+            service=mock_service,
+            user_google_email="user@example.com",
+            file_id="file123",
+        )
+
+
 # ---------------------------------------------------------------------------
 # check_drive_file_public_access — Shared Drive public access
 # ---------------------------------------------------------------------------
@@ -3521,6 +3661,73 @@ async def test_check_drive_file_public_access_shared_drive(mock_resolve):
 
     assert "PUBLIC ACCESS ENABLED" in result
     assert "Shared: True" in result
+
+
+def _public_access_service(file_metadata: dict) -> Mock:
+    service = Mock()
+    service.files().list().execute.return_value = {
+        "files": [{"id": file_metadata["id"], "name": file_metadata["name"]}]
+    }
+    service.files().get().execute.return_value = file_metadata
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_check_drive_file_public_access_viewer_is_unknown(
+    mock_resolve: AsyncMock, shared: bool
+) -> None:
+    """A caller who can't share the file gets no inline permissions to judge by."""
+    mock_resolve.return_value = ("file456", {})
+    mock_service = _public_access_service(
+        {
+            "id": "file456",
+            "name": "shared-with-me.png",
+            "mimeType": "image/png",
+            "shared": shared,
+        }
+    )
+
+    result = await _unwrap(check_drive_file_public_access)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name="shared-with-me.png",
+    )
+
+    assert f"Shared: {shared}" in result
+    assert "NO PUBLIC ACCESS" not in result
+    assert "PUBLIC ACCESS UNKNOWN" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_check_drive_file_public_access_shared_drive_reader_is_unknown(
+    mock_resolve: AsyncMock,
+) -> None:
+    """A 403 from permissions.list reports unknown instead of failing."""
+    mock_resolve.return_value = ("file123", {})
+    mock_service = _public_access_service(
+        {
+            "id": "file123",
+            "name": "spec.pdf",
+            "mimeType": "application/pdf",
+            "driveId": "0ASharedDriveId",
+        }
+    )
+    mock_service.permissions().list().execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"),
+        b'{"error": {"errors": [{"reason": "insufficientFilePermissions"}]}}',
+    )
+
+    result = await _unwrap(check_drive_file_public_access)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_name="spec.pdf",
+    )
+
+    assert "File: spec.pdf" in result
+    assert "PUBLIC ACCESS UNKNOWN" in result
 
 
 @pytest.mark.asyncio
@@ -3670,6 +3877,33 @@ async def test_get_drive_shareable_link_my_drive_uses_inline(mock_resolve):
     mock_service.permissions.return_value.list.return_value.execute.assert_not_called()
     assert "Shared: False" in result
     assert "user@example.com" in result
+
+
+@pytest.mark.asyncio
+@patch("gdrive.drive_tools.resolve_drive_item", new_callable=AsyncMock)
+async def test_get_drive_shareable_link_my_drive_hidden_permissions(
+    mock_resolve: AsyncMock,
+) -> None:
+    """A My Drive caller who can't share the file still gets its links."""
+    mock_resolve.return_value = ("file456", {})
+    mock_service = Mock()
+    mock_service.files().get().execute.return_value = {
+        "id": "file456",
+        "name": "shared-with-me.pdf",
+        "mimeType": "application/pdf",
+        "shared": False,
+        "webViewLink": "https://drive.google.com/file/d/file456/view",
+    }
+
+    result = await _unwrap(get_drive_shareable_link)(
+        service=mock_service,
+        user_google_email="user@example.com",
+        file_id="file456",
+    )
+
+    assert "Shared: False" in result
+    assert "View: https://drive.google.com/file/d/file456/view" in result
+    assert "Current permissions:" not in result
 
 
 # ---------------------------------------------------------------------------
