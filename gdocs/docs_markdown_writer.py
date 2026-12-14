@@ -141,25 +141,12 @@ def _emit_requests(tokens, requests, tab_id, start_index, link_color=None):
                     open_items.pop()
                 elif item.type == "table_open":
                     row_cells, k = _collect_table_cells(tokens, k)
-<<<<<<< HEAD
-                    _emit_table_rows_as_text(row_cells, requests, cursor, tab_id)
-                elif item.type == "list_item_open":
-                    # Inner structure typically - list_item_open, paragraph_open, inline, paragraph_close, list_item_close
-                    # Find the inline token within this list_item
-                    if k + 2 < j and tokens[k + 2].type == "inline":
-                        inline_tok = tokens[k + 2]
-                        text, inline_styles = _render_inline_with_styles(
-                            inline_tok.children or [], cursor[0], tab_id, link_color
-                        )
-                        text += "\n"
-                        requests.append(_build_insert_text(cursor[0], text, tab_id))
-                        cursor[0] += _utf16_len(text)
-                        requests.extend(inline_styles)
-=======
                     rows = _table_rows_as_text(row_cells, tab_id)
                     blocks = [(row, [], row.count("\n")) for row in rows]
                 else:
-                    text, styles = _render_nested_block(item, cursor[0], tab_id)
+                    text, styles = _render_nested_block(
+                        item, cursor[0], tab_id, link_color
+                    )
                     if text and open_items[-1]:
                         blocks = [(text, styles, 0)]
                     elif text:
@@ -174,7 +161,6 @@ def _emit_requests(tokens, requests, tab_id, start_index, link_color=None):
                     cursor[0] += _utf16_len(text)
                     requests.extend(styles)
                     open_items = [True] * len(open_items)
->>>>>>> v2.10.2
                 k += 1
             list_end = cursor[0]
             if list_end > list_start:
@@ -236,21 +222,10 @@ def _emit_requests(tokens, requests, tab_id, start_index, link_color=None):
                     _emit_table_rows_as_text(row_cells, requests, cursor, tab_id)
                     k += 1
                     continue
-<<<<<<< HEAD
-                if (
-                    tokens[k].type == "paragraph_open"
-                    and k + 1 < j
-                    and tokens[k + 1].type == "inline"
-                ):
-                    inline_tok = tokens[k + 1]
-                    text, inline_styles = _render_inline_with_styles(
-                        inline_tok.children or [], cursor[0], tab_id, link_color
-                    )
-                    text += "\n"
-=======
-                text, styles = _render_nested_block(tokens[k], cursor[0], tab_id)
+                text, styles = _render_nested_block(
+                    tokens[k], cursor[0], tab_id, link_color
+                )
                 if text:
->>>>>>> v2.10.2
                     requests.append(_build_insert_text(cursor[0], text, tab_id))
                     cursor[0] += _utf16_len(text)
                     requests.extend(styles)
@@ -306,7 +281,10 @@ def _emit_requests(tokens, requests, tab_id, start_index, link_color=None):
 
 
 def _render_nested_block(
-    tok: Token, base_index: int, tab_id: Optional[str]
+    tok: Token,
+    base_index: int,
+    tab_id: Optional[str],
+    link_color: Optional[str] = None,
 ) -> tuple[str, list[dict]]:
     """Return newline-ended text and styles for a token inside a list or blockquote.
 
@@ -315,7 +293,7 @@ def _render_nested_block(
     """
     if tok.type == "inline":
         text, styles = _render_inline_with_styles(
-            tok.children or [], base_index, tab_id
+            tok.children or [], base_index, tab_id, link_color
         )
         return text + "\n", styles
     if tok.type not in ("fence", "code_block") or not tok.content.strip():

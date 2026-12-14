@@ -57,3 +57,14 @@ def test_link_color_reaches_append_mode():
         "see [AW](https://arachnidworks.com)", 5, link_color="#8C2433"
     )
     assert len(_colored_links(requests)) == 1
+
+
+def test_link_color_reaches_list_items_and_blockquotes():
+    for md in (
+        "- [AW](https://arachnidworks.com)",
+        "> [AW](https://arachnidworks.com)",
+    ):
+        assert (
+            len(_colored_links(markdown_to_docs_requests(md, link_color="#8C2433")))
+            == 1
+        )
