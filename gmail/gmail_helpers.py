@@ -40,12 +40,17 @@ import httplib2
 from fastmcp.exceptions import ToolError as ToolExecutionError
 from googleapiclient.errors import HttpError
 
+from core.config import get_gmail_timezone
 from core.file_limits import (
     FileTooLargeError,
     ensure_within_file_size_limit,
     get_max_file_bytes,
 )
-from core.utils import GOOGLE_API_WRITE_RETRIES, UserInputError
+from core.utils import (
+    GOOGLE_API_WRITE_RETRIES,
+    UserInputError,
+    is_rate_limit_or_quota_error,
+)
 from gmail.gmail_web_mime import (
     TextDirection,
     assemble_alternative,
@@ -1408,17 +1413,29 @@ def _resolve_direction(direction: TextDirection, text: str) -> str:
 
 
 def _derive_web_bodies(
-    body: str, body_format: Literal["plain", "html"], direction: TextDirection
+    body: str,
+    body_format: Literal["plain", "html"],
+    direction: TextDirection,
+    signature_html: str = "",
+    plain_quote: str = "",
 ) -> tuple[str, str]:
     """Derive the (text/plain, text/html) parts of a Gmail-web compose.
 
     Plain text becomes Gmail's typed ``<div>`` structure inside the direction
     container; HTML is wrapped in that container unless it already starts with
-    one, and its plain part keeps block breaks.
+    one, and its plain part keeps block breaks. The signature carries Gmail's
+    marker in the HTML part. ``plain_quote`` is quoted text following a plain body.
     """
     if body_format == "plain":
-        html_part = plain_body_to_html(body)
-        return body, new_message_html(html_part, _resolve_direction(direction, body))
+        plain_part, html_part = _append_plain_signature(
+            body, plain_body_to_html(body), signature_html
+        )
+        if plain_quote:
+            plain_part = f"{plain_part}\n\n{plain_quote}"
+            html_part = f"{html_part}<div><br></div>{plain_body_to_html(plain_quote)}"
+        resolved = _resolve_direction(direction, plain_part)
+        return plain_part, new_message_html(html_part, resolved)
+    body = _append_html_signature(body, signature_html)
     plain_part = html_to_text_preserving_breaks(body).strip()
     if _LEADING_DIR_DIV_RE.match(body) is None:
         resolved = _resolve_direction(direction, plain_part)
@@ -1430,14 +1447,25 @@ def _derive_web_bodies(
 
 
 def _parse_message_date(value: str) -> Optional[datetime]:
-    """Parse a Date header in the sender's own offset, or return None.
+    """Parse a Date header for display, or return None.
 
-    Gmail shows the sender's wall-clock time, not UTC.
+    Like Gmail web, the time is shown in the reader's zone, ``get_gmail_timezone()``;
+    unset, or when converting leaves datetime's range, the sender's offset is kept.
     """
     try:
-        return parsedate_to_datetime(value)
+        parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         return None
+    display_tz = get_gmail_timezone()
+    if display_tz is None:
+        return parsed
+    if parsed.tzinfo is None:
+        # RFC 5322 "-0000" parses naive and means UTC.
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(display_tz)
+    except OverflowError:
+        return parsed
 
 
 def _fill_missing_body(plain: str, html_body: str) -> tuple[str, str]:
@@ -1695,14 +1723,17 @@ def _build_web_compose_raw(
     reply_target: Optional[Mapping[str, Any]],
     priority: MessagePriority,
     prefix_reply_subject: bool = True,
+    signature_html: str = "",
 ) -> str:
     """Build a Gmail-web raw message for the attachment-free send/draft paths.
 
-    Both body parts are derived from ``body``; when ``reply_target`` (the
-    parent from the thread reply context) is given, Gmail's reply trail is
-    appended to them.
+    Both body parts are derived from ``body`` and ``signature_html``; when
+    ``reply_target`` (the parent from the thread reply context) is given,
+    Gmail's reply trail is appended to them.
     """
-    plain_part, html_part = _derive_web_bodies(body, body_format, direction)
+    plain_part, html_part = _derive_web_bodies(
+        body, body_format, direction, signature_html
+    )
     if reply_target:
         plain_part, html_part = _build_web_reply_bodies(
             plain_part, html_part, reply_target
@@ -1780,6 +1811,32 @@ def _wrap_signature_html(signature_html: str) -> str:
         '<div data-smartmail="gmail_signature">'
         f'<div dir="ltr">{signature_html}</div></div>'
     )
+
+
+def _append_html_signature(body: str, signature_html: str) -> str:
+    """Append signature HTML to an HTML body, inside Gmail's signature marker."""
+    if not signature_html.strip():
+        return body
+    separator = _html_signature_separator(body)
+    return f"{body}{separator}{_wrap_signature_html(signature_html)}"
+
+
+def _append_plain_signature(
+    plain_part: str, html_part: str, signature_html: str
+) -> tuple[str, str]:
+    """Append a signature to a plain body and its HTML conversion.
+
+    A signature with no text, such as an image, leaves the text part unchanged.
+    """
+    if not signature_html.strip():
+        return plain_part, html_part
+    has_body = bool(plain_part.strip())
+    signature_text = _signature_html_to_text(signature_html).strip()
+    if signature_text:
+        separator = "\n\n" if has_body else ""
+        plain_part = f"{plain_part}{separator}{signature_text}"
+    separator = "<div><br></div>" if has_body else ""
+    return plain_part, f"{html_part}{separator}{_wrap_signature_html(signature_html)}"
 
 
 async def _get_send_as_entries(service) -> List[Dict[str, Any]]:
@@ -2437,3 +2494,93 @@ async def _send_existing_draft(service, draft_id: str) -> Dict[str, Any]:
         if _http_error_status(exc) == 404:
             raise _draft_not_found(draft_id) from exc
         raise
+
+
+_THREAD_SEARCH_HEADERS = ["Subject", "From", "Date"]
+_UNDELIVERED_LABELS = frozenset({"DRAFT", "TRASH", "SPAM"})
+
+
+def _thread_summary_lines(messages: List[Dict[str, Any]]) -> List[str]:
+    """Summarise a thread from its sent and received messages."""
+    delivered = [
+        msg
+        for msg in messages
+        if not _UNDELIVERED_LABELS.intersection(msg.get("labelIds") or ())
+    ] or messages
+    first = _extract_headers(delivered[0].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    last = _extract_headers(delivered[-1].get("payload") or {}, _THREAD_SEARCH_HEADERS)
+    labels = sorted({label for msg in messages for label in msg.get("labelIds") or ()})
+    lines = [
+        f"     Messages: {len(delivered)}",
+        f"     Subject: {first.get('Subject', '(no subject)')}",
+        f"     Last From: {last.get('From', 'unknown')}",
+        f"     Last Date: {last.get('Date', 'unknown')}",
+        f"     Last Message ID: {delivered[-1].get('id')}",
+    ]
+    if labels:
+        lines.append(f"     Labels: {', '.join(labels)}")
+    return lines
+
+
+async def search_gmail_threads_page(
+    service: Any,
+    query: str,
+    page_size: int,
+    page_token: Optional[str],
+    include_headers: bool,
+    user_google_email: Optional[str],
+) -> str:
+    """Search Gmail conversations (users.threads.list) and format one page."""
+    params: Dict[str, Any] = {"userId": "me", "q": query, "maxResults": page_size}
+    if page_token:
+        params["pageToken"] = page_token
+    response = (
+        await asyncio.to_thread(service.users().threads().list(**params).execute) or {}
+    )
+    threads = response.get("threads") or []
+    next_page_token = response.get("nextPageToken")
+    if not threads:
+        lines = [f"No threads found for query: '{query}'"]
+        if next_page_token:
+            lines.append(f"Next page token: {next_page_token}")
+        return "\n".join(lines)
+
+    lines = [f"Found {len(threads)} threads matching '{query}':", "", "THREADS:"]
+    throttled = False
+    for index, thread in enumerate(threads, 1):
+        thread_id = thread["id"]
+        lines.append(f"  {index}. Thread ID: {thread_id}")
+        if include_headers:
+            messages: List[Dict[str, Any]] = []
+            if not throttled:
+                _, detail, error = await _fetch_with_retry(
+                    lambda: (
+                        service.users()
+                        .threads()
+                        .get(
+                            userId="me",
+                            id=thread_id,
+                            format="metadata",
+                            metadataHeaders=_THREAD_SEARCH_HEADERS,
+                        )
+                    ),
+                    thread_id,
+                    "thread",
+                    "search_gmail_messages",
+                )
+                messages = (detail or {}).get("messages") or []
+                throttled = isinstance(
+                    error, HttpError
+                ) and is_rate_limit_or_quota_error(error)
+            if messages:
+                lines.extend(_thread_summary_lines(messages))
+            else:
+                lines.append("     Headers: unavailable (metadata fetch failed)")
+        if snippet := _clean_gmail_snippet(thread.get("snippet")):
+            lines.append(f"     Snippet: {snippet}")
+        url = _generate_gmail_web_url(thread_id, user_google_email=user_google_email)
+        lines.append(f"     Thread Link: {url}")
+        lines.append("")
+    if next_page_token:
+        lines.append(f"Next page token: {next_page_token}")
+    return "\n".join(lines).rstrip()
