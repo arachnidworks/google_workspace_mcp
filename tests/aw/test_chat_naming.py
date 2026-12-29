@@ -382,3 +382,68 @@ async def test_resolve_sender_output_unchanged():
         people_service, {"name": "users/1", "displayName": "Test User"}
     )
     assert result == "Test User"
+
+
+@pytest.mark.asyncio
+async def test_list_spaces_pages_and_keeps_human_names():
+    """page_token is sent, the next token is shown, and DMs stay named."""
+    from aw.chat_tools import list_spaces
+
+    chat = Mock()
+    chat.spaces().list().execute.return_value = {
+        "spaces": [{"name": "spaces/D", "spaceType": "DIRECT_MESSAGE"}],
+        "nextPageToken": "page-3",
+    }
+    chat.spaces().messages().list().execute.return_value = {
+        "messages": [{"sender": {"name": "users/9", "displayName": "Jacob"}}]
+    }
+
+    people = Mock()
+    people.people().get().execute.return_value = {}
+
+    output = await _unwrap(list_spaces)(
+        chat_service=chat,
+        people_service=people,
+        user_google_email="test@example.com",
+        page_token="page-2",
+    )
+
+    assert chat.spaces().list.call_args.kwargs["pageToken"] == "page-2"
+    assert "- DM: Jacob (ID: spaces/D, Type: DIRECT_MESSAGE)" in output
+    assert output.endswith("Next page token: page-3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resolve_names,expected",
+    [
+        (True, "- Jacob (users/9, member)"),
+        (False, "- users/9 (member)"),
+    ],
+)
+async def test_list_spaces_members_named_from_senders(resolve_names, expected):
+    """Members People cannot name take their message sender name."""
+    from aw.chat_tools import list_spaces
+
+    chat = Mock()
+    chat.spaces().get().execute.return_value = {"spaceType": "GROUP_CHAT"}
+    chat.spaces().members().list().execute.return_value = {
+        "memberships": [
+            {"member": {"name": "users/9", "type": "HUMAN"}, "role": "ROLE_MEMBER"}
+        ]
+    }
+    chat.spaces().messages().list().execute.return_value = {
+        "messages": [{"sender": {"name": "users/9", "displayName": "Jacob"}}]
+    }
+    people = Mock()
+    people.people().getBatchGet().execute.return_value = {}
+
+    output = await _unwrap(list_spaces)(
+        chat_service=chat,
+        people_service=people,
+        user_google_email="test@example.com",
+        space_id="G",
+        resolve_names=resolve_names,
+    )
+
+    assert expected in output
