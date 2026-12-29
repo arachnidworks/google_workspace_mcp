@@ -17,6 +17,8 @@ Lists one page of Google Chat spaces (rooms and direct messages) accessible to t
 | space_id | string | no | | List this space's members instead: people, apps and groups, with role and pending invites; at most `page_size` are shown. Needs `chat.memberships.readonly` (in the default Chat scopes; not available in service-account mode) |
 | page_token | string | no | | Token from a previous response's `Next page token`. Keep all other parameters unchanged between pages. Not used with `space_id` |
 
+**ArachnidWorks deployment:** `list_spaces` also takes `resolve_names` (boolean, default `true`; `false` skips the per-space naming lookups), and a `find_direct_message` tool finds direct messages by the other participant's name (`query`, case-insensitive substring, among the first 100 DMs).
+
 ---
 
 ## Messages
@@ -89,7 +91,7 @@ Downloads an attachment from a Chat message. Returns a local file path (stdio mo
 
 **Space IDs**: Call `list_spaces` first to discover available spaces and their IDs. You need the space ID for all message operations on existing spaces; the exception is `send_message` with `create_space_name`, which creates the space and returns its ID.
 
-**Unnamed spaces**: Direct messages and group chats have no name of their own, so `list_spaces`, `get_messages` and `search_messages` label them after up to three other members (e.g. `Alice Smith, Bob Jones and 2 others`). Naming needs the `chat.memberships.readonly` and `contacts.readonly` scopes (requested with the Chat scopes) and the People API enabled in the Google Cloud project. Tokens granted before `chat.memberships.readonly` was added keep working without re-consent. If the member lookup fails, for example because that scope is missing, the label falls back to `Direct message` or `Group chat`; if only a member's name cannot be resolved, their user ID (e.g. `users/123`) is shown in its place.
+**Unnamed spaces**: Direct messages and group chats have no name of their own. `get_messages` and `search_messages` label them after up to three other members (e.g. `Alice Smith, Bob Jones and 2 others`), falling back to `Direct message` or `Group chat` if the member lookup fails, for example because `chat.memberships.readonly` is missing. `list_spaces` and `find_direct_message` also use the names of recent message senders and label them `DM: Alice Smith` or `Group: Alice Smith, Bob Jones` (up to five names), so they can still name a chat without that scope; if nothing identifies anyone the label is `Unnamed DM` or `Unnamed Group Chat`. If only a member's name cannot be resolved, their user ID (e.g. `users/123`) is shown in its place. Naming uses the `contacts.readonly` scope and the People API, which must be enabled in the Google Cloud project. Tokens granted before `chat.memberships.readonly` was added keep working without re-consent.
 
 **Message resource names**: Messages are identified by their full resource name in the format `spaces/SPACE_ID/messages/MESSAGE_ID`. This is the value expected by `create_reaction` and `download_chat_attachment`.
 

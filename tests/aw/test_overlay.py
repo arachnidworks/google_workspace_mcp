@@ -74,11 +74,23 @@ def test_entrypoint_imports_and_routes_chat_to_overlay():
     subprocess.run([sys.executable, "-c", code], cwd=REPO, check=True)
 
 
+def test_entrypoint_serves_aw_list_spaces_schema():
+    code = (
+        "import asyncio, importlib, aw_main, main, core.server as s;"
+        "importlib.import_module(main.SERVICE_MODULES['chat']);"
+        "tools = {t.name: t for t in asyncio.run(s.server.list_tools())};"
+        "p = tools['list_spaces'].parameters['properties'];"
+        "assert {'resolve_names', 'space_id', 'page_token'} <= set(p), p"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=REPO, check=True)
+
+
 def test_chat_override_registers_aw_tools():
     code = (
         "import asyncio, aw.chat_tools, core.server as s;"
         "t = asyncio.run(s.server.get_tool('list_spaces'));"
-        "assert 'resolve_names' in t.parameters['properties'], t.parameters;"
+        "p = t.parameters['properties'];"
+        "assert {'resolve_names', 'space_id', 'page_token'} <= set(p), p;"
         "assert asyncio.run(s.server.get_tool('find_direct_message'));"
         "assert asyncio.run(s.server.get_tool('get_messages'))"
     )

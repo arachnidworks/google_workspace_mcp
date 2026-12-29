@@ -4,11 +4,15 @@ AW Chat tool override (overlay; gchat/chat_tools.py stays upstream-owned).
 Loaded in place of gchat.chat_tools by aw_main.py. Imports the upstream module
 so every upstream Chat tool registers as usual, then swaps in the AW
 list_spaces (resolve_names flag, DM message-sender fallback) and adds
-find_direct_message. Both were live in workspace-mcp-00025-hom.
+find_direct_message. Both were live in workspace-mcp-00025-hom. list_spaces
+keeps upstream's space_id and page_token via upstream helpers. Upstream's own
+space naming is not used: it needs chat.memberships.readonly and never reads
+message senders, so coworkers can show as raw users/{id}.
 """
 
 import asyncio
 import logging
+from typing import Optional
 
 from mcp.types import ToolAnnotations
 
@@ -16,7 +20,13 @@ import gchat.chat_tools  # noqa: F401  registers the upstream Chat tools
 from auth.service_decorator import require_multiple_services
 from core.server import server
 from core.utils import handle_http_errors
+from gchat.chat_helpers import (
+    _format_space_members,
+    _none_if_blank,
+    _normalize_space_resource_name,
+)
 from gchat.space_naming import (
+    _message_name_map,
     resolve_self_user_id,
     resolve_space_label,
 )
@@ -63,18 +73,44 @@ async def list_spaces(
     page_size: int = 100,
     space_type: str = "all",  # "all", "room", "dm"
     resolve_names: bool = True,
+    space_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """
-    Lists Google Chat spaces (rooms and direct messages) accessible to the user.
+    Lists Google Chat spaces (rooms and direct messages) accessible to the user,
+    or the members of one space.
 
     Args:
         resolve_names: When True (default), resolve participant names so DMs and
                        group chats get human-readable labels. Set False for a
                        faster bare listing that skips per-space member lookups.
+        space_id: Space (spaces/X or a bare ID X) whose members to list instead
+            of spaces, up to page_size: people, apps and groups with role and
+            invite state.
+        page_token: Token for the next page of spaces, taken from a previous
+            response. Keep all other arguments unchanged. Not used with space_id.
 
     Returns:
-        str: A formatted list of Google Chat spaces accessible to the user.
+        str: A formatted list of Google Chat spaces, or of the members of space_id.
+            When more spaces remain, a "Next page token" line is appended.
     """
+    space_id = _none_if_blank(space_id)
+    page_token = _none_if_blank(page_token)
+    if space_id is not None:
+        space_id = _normalize_space_resource_name(space_id)
+        logger.info(f"[list_spaces] Members of {space_id}")
+        members = await _format_space_members(
+            chat_service, people_service, space_id, max(page_size, 1)
+        )
+        if resolve_names:
+            # Upstream leaves users/{id} where People has no name; senders do.
+            name_map = await _message_name_map(chat_service, space_id)
+            for nid, name in name_map.items():
+                members = members.replace(
+                    f"- users/{nid} (", f"- {name} (users/{nid}, "
+                )
+        return members
+
     logger.info(f"[list_spaces] Email={user_google_email}, Type={space_type}")
 
     # Build filter based on space_type
@@ -87,13 +123,23 @@ async def list_spaces(
     request_params = {"pageSize": page_size}
     if filter_param:
         request_params["filter"] = filter_param
+    if page_token:
+        request_params["pageToken"] = page_token
 
     response = await asyncio.to_thread(
         chat_service.spaces().list(**request_params).execute
     )
 
     spaces = response.get("spaces", [])
+    next_page_token = response.get("nextPageToken")
     if not spaces:
+        if next_page_token:
+            return (
+                f"No Chat spaces on this page for type '{space_type}', "
+                f"and more pages remain.\nNext page token: {next_page_token}"
+            )
+        if page_token:
+            return f"No more Chat spaces for type '{space_type}'."
         return f"No Chat spaces found for type '{space_type}'."
 
     self_user_id = (
@@ -115,6 +161,8 @@ async def list_spaces(
         space_type_actual = space.get("spaceType", "UNKNOWN")
         output.append(f"- {space_name} (ID: {space_id}, Type: {space_type_actual})")
 
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
     return "\n".join(output)
 
 
